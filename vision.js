@@ -129,7 +129,7 @@
     }
     return ang;
   }
-  function findCard(im) {
+  function findCard(im, least = 0.06) { // least: 사진에서 카드가 차지해야 하는 최소 넓이
     const { width: w, height: h } = im, n = w * h, px = smooth(im), bg = backgroundColors(px, w, h);
     const dm = new Float32Array(n);
     for (let i = 0, o = 0; i < n; i++, o += 3) {
@@ -172,7 +172,7 @@
         }
         if (!top || list.length > top.length) top = list;
       }
-      if (!top || top.length < n * 0.05) continue;
+      if (!top || top.length < n * least * 0.83) continue;
       const lo = new Int32Array(h).fill(1e9), hi = new Int32Array(h).fill(-1), ends = [];
       for (const i of top) { const y = (i / w) | 0, x = i - y * w; if (x < lo[y]) lo[y] = x; if (x > hi[y]) hi[y] = x; }
       for (let y = 0; y < h; y++) if (hi[y] >= 0) ends.push([lo[y], y], [hi[y], y]);
@@ -197,13 +197,118 @@
       const q = orderQuad(raw.map(([u, v]) => [u * c - v * s, u * s + v * c]));
       if (q.some(p => p[0] < -2 || p[1] < -2 || p[0] > w + 1 || p[1] > h + 1)) continue;
       const area = quadArea(q);
-      if (area < n * 0.06 || area > n * 0.96) continue;
+      if (area < n * least || area > n * 0.96) continue;
       const ratio = (dist(q[0], q[1]) + dist(q[3], q[2])) / (dist(q[1], q[2]) + dist(q[0], q[3]));
       const inl = (T0.inliers + B0.inliers + L0.inliers + R0.inliers) / 4;
       const score = Math.exp(-Math.abs(Math.log(ratio / (CARD_W / CARD_H))) * 7) * clamp(top.length / area, 0, 1) * inl;
       if (!best || score > best.score) best = { quad: q, score, area: area / n };
     }
     return best && best.score > 0.55 ? best : null;
+  }
+
+  // 네 변을 따라 실제로 색 경계가 있는 비율(변마다 0~1). 바탕 무늬를 카드로 착각했는지 가린다.
+  function support(px, w, h, q, N = 26) {
+    return q.map((A, s) => {
+      const B = q[(s + 1) % 4], L = dist(A, B) || 1, nx = -(B[1] - A[1]) / L, ny = (B[0] - A[0]) / L;
+      let sum = 0;
+      for (let k = 0; k < N; k++) {
+        const t = 0.1 + 0.8 * k / (N - 1), x = A[0] + (B[0] - A[0]) * t, y = A[1] + (B[1] - A[1]) * t;
+        let m = 0;
+        for (let o = -1; o <= 1; o++) {
+          const xa = Math.round(x + nx * (o - 1.5)), ya = Math.round(y + ny * (o - 1.5)), xb = Math.round(x + nx * (o + 1.5)), yb = Math.round(y + ny * (o + 1.5));
+          if (xa < 0 || ya < 0 || xb < 0 || yb < 0 || xa >= w || xb >= w || ya >= h || yb >= h) continue;
+          const a = (ya * w + xa) * 3, b = (yb * w + xb) * 3;
+          m = Math.max(m, Math.abs(px[a] - px[b]), Math.abs(px[a + 1] - px[b + 1]), Math.abs(px[a + 2] - px[b + 2]));
+        }
+        sum += clamp((m - 5) / 15, 0, 1);
+      }
+      return sum / N;
+    });
+  }
+  const quality = s => 0.5 * Math.min(...s) + 0.125 * (s[0] + s[1] + s[2] + s[3]);
+
+  // 바탕색을 가정하지 않고 곧은 경계선 네 개로 카드를 찾는다. 무늬 있는 바닥이나 주변 물건이 있을 때 쓴다.
+  // guide: {x, y: 중심, w: 예상 너비(px), lo, hi: 너비 허용 배수, off: 중심 허용 거리(배수)}
+  function findByEdges(px, w, h, guide) {
+    const { x: gx, y: gy, w: gw, lo = 0.4, hi = 1.25, off = 0.4 } = guide, reach = gw * (hi * 0.75 + off), n = w * h;
+    const ex = new Float32Array(n), ey = new Float32Array(n), xs = [];
+    const x0 = Math.max(1, Math.floor(gx - reach)), x1 = Math.min(w - 2, Math.ceil(gx + reach)), y0 = Math.max(1, Math.floor(gy - reach * 1.4)), y1 = Math.min(h - 2, Math.ceil(gy + reach * 1.4));
+    const diff = (a, b) => Math.max(Math.abs(px[a] - px[b]), Math.abs(px[a + 1] - px[b + 1]), Math.abs(px[a + 2] - px[b + 2]));
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const i = y * w + x, a = diff((i - 1) * 3, (i + 1) * 3), b = diff((i - w) * 3, (i + w) * 3);
+      if (a > 7 && a > b * 0.7) ex[i] = Math.min(a, 32);
+      if (b > 7 && b > a * 0.7) ey[i] = Math.min(b, 32);
+      if (ex[i] || ey[i]) xs.push(i);
+    }
+    const R = Math.ceil(Math.hypot(w, h)), nb = R * 2 + 1, peaks = v => {
+      const s = new Float32Array(nb), r = [];
+      for (let i = 1; i < nb - 1; i++) s[i] = v[i - 1] * 0.5 + v[i] + v[i + 1] * 0.5;
+      for (let i = 2; i < nb - 2; i++) if (s[i] > gw * 5 && s[i] >= s[i - 1] && s[i] > s[i + 1] && s[i] >= s[i - 2] && s[i] > s[i + 2]) r.push([i - R, s[i]]);
+      return r.sort((a, b) => b[1] - a[1]).slice(0, 10).map(p => p[0]).sort((a, b) => a - b);
+    };
+    const found = [];
+    for (let deg = -8; deg <= 8; deg++) {
+      const c = Math.cos(deg / 57.2958), s = Math.sin(deg / 57.2958), A = new Float32Array(nb), B = new Float32Array(nb);
+      for (const i of xs) {
+        const y = (i / w) | 0, X = i - y * w - gx, Y = y - gy;
+        if (ex[i]) A[Math.round(X * c + Y * s) + R] += ex[i];
+        if (ey[i]) B[Math.round(-X * s + Y * c) + R] += ey[i];
+      }
+      const U = peaks(A), W = peaks(B);
+      for (let a = 0; a < U.length; a++) for (let b = a + 1; b < U.length; b++) {
+        const cw = U[b] - U[a], mu = (U[a] + U[b]) / 2;
+        if (cw < gw * lo || cw > gw * hi || Math.abs(mu) > gw * off) continue;
+        for (let e = 0; e < W.length; e++) for (let f = e + 1; f < W.length; f++) {
+          const ch = W[f] - W[e], mv = (W[e] + W[f]) / 2, bad = Math.abs(Math.log(cw / ch / (CARD_W / CARD_H)));
+          if (bad > 0.05 || Math.abs(mv) > gw * off * 1.4) continue;
+          const q = [[U[a], W[e]], [U[b], W[e]], [U[b], W[f]], [U[a], W[f]]].map(([u, v]) => [gx + u * c - v * s, gy + u * s + v * c]);
+          if (q.some(p => p[0] < 0 || p[1] < 0 || p[0] > w - 1 || p[1] > h - 1) || quality(support(px, w, h, q, 9)) < 0.45) continue;
+          found.push({ quad: q, w: cw, score: quality(support(px, w, h, q)) * Math.exp(-bad * 3) });
+        }
+      }
+    }
+    if (!found.length) return null;
+    const mid = f => [(f.quad[0][0] + f.quad[2][0]) / 2, (f.quad[0][1] + f.quad[2][1]) / 2], top = found.reduce((a, b) => (b.score > a.score ? b : a));
+    // 인쇄 테두리도 카드와 비율이 비슷하다. 바로 바깥에 나란한 네모가 또 있으면 그쪽이 카드 끝이다.
+    const outer = found.filter(f => f.score > top.score * 0.68 && f.w > top.w * 1.045 && f.w < top.w * 1.19 && dist(mid(f), mid(top)) < top.w * 0.04).sort((a, b) => b.score - a.score)[0];
+    return outer || top;
+  }
+
+  // 두 방법을 함께 써서 카드를 찾는다. guide가 있으면 그 근처에 있는 카드만 받는다.
+  function locate(im, guide) {
+    const { width: w, height: h } = im, px = smooth(im), whole = !guide;
+    const g = guide || { x: w / 2, y: h / 2, w: Math.min(w, h * CARD_W / CARD_H) * 0.7, lo: 0.4, hi: 1.35, off: 0.5 };
+    const fits = q => {
+      if (whole) return true;
+      const cx = (q[0][0] + q[1][0] + q[2][0] + q[3][0]) / 4, cy = (q[0][1] + q[1][1] + q[2][1] + q[3][1]) / 4, cw = (dist(q[0], q[1]) + dist(q[3], q[2])) / 2;
+      return Math.abs(cx - g.x) < g.w * 0.45 && Math.abs(cy - g.y) < g.w * 0.6 && cw > g.w * 0.25 && cw < g.w * 1.4;
+    };
+    const rate = hit => hit && fits(hit.quad) ? Object.assign(hit, { edge: quality(support(px, w, h, hit.quad)) }) : null;
+    const a = rate(findCard(im, whole ? 0.06 : 0.02));
+    if (a && (whole || a.edge > 0.72)) return a;
+    const e = findByEdges(px, w, h, g), b = e && e.score > 0.68 ? { quad: orderQuad(e.quad), score: e.score, edge: e.score } : null;
+    if (a && (!b || a.edge > b.edge * 0.92)) return whole || a.edge > 0.42 ? a : null;
+    return b;
+  }
+
+  // ---------- 자동 촬영 판정 ----------
+  // 조건이 맞은 시간을 모은다. 한 번 어긋나면 처음부터가 아니라 조금만 깎는다. 움직임은 화면 주기와 무관하게 초당 속도로 본다.
+  function autoGate(need = 700) {
+    let held = 0, level = false, at = 0, mid = null, midAt = 0, last = null, lastAt = -1e9, hits = 0;
+    // {q, t(ms), wide(안내 틀 대비 너비), min, deg, sensor, gw(안내 틀 너비, q와 같은 단위)}
+    return s => {
+      const dt = at ? Math.min(400, s.t - at) : 0; at = s.t;
+      level = s.deg < (level ? (s.sensor ? 3 : 6) : (s.sensor ? 2 : 4));
+      let still = false;
+      if (s.q) {
+        const m = [0, 1].map(i => (s.q[0][i] + s.q[1][i] + s.q[2][i] + s.q[3][i]) / 4), gone = s.t - midAt;
+        still = !!mid && gone < 900 && dist(m, mid) / s.gw / Math.max(0.05, gone / 1000) < 0.3;
+        mid = m; midAt = s.t; last = s.q; lastAt = s.t;
+      }
+      const size = !s.q ? null : s.wide < s.min ? 'far' : s.wide > 1.16 ? 'near' : 'ok', ok = !!s.q && size === 'ok' && level && still;
+      held = ok ? held + dt : Math.max(0, held - dt * 1.5); hits = held ? hits + (ok ? 1 : 0) : 0;
+      return { q: s.q || (s.t - lastAt < 500 ? last : null), card: !!s.q, size, level, still, held: Math.min(1, held / need), shoot: ok && held >= need && hits >= 3 };
+    };
   }
 
   // ---------- 외곽선 정밀 보정(원본 해상도) ----------
@@ -328,13 +433,14 @@
   }
 
   // ---------- 인쇄 테두리 찾기 ----------
+  // 네 변 모두 카드 끝에서 인쇄 테두리의 안쪽 끝까지를 잰다(PSA 용어집의 센터링 정의와 같다).
   // 변마다 [시작 깊이, 끝 깊이](mm)와 신뢰도를 돌려준다. 좌우 변은 위→아래, 위아래 변은 왼쪽→오른쪽.
   function findInner(rect, ppm, margin) {
-    const out = {}, get = sampler(rect), N = 96, D0 = 0.7, D1 = 9.5, step = 1 / ppm, gap = 2;
+    const get = sampler(rect), N = 96, D0 = 0.7, D1 = 9.5, step = 1 / ppm, gap = 2, info = {}, out = {};
     for (const side of ['l', 'r', 't', 'b']) {
       const L = side === 'l' || side === 'r' ? CARD_H : CARD_W;
       const at = (a, d) => side === 'l' ? [d, a] : side === 'r' ? [CARD_W - d, a] : side === 't' ? [a, d] : [a, CARD_H - d];
-      const peaks = [];
+      const peaks = [], profs = [];
       for (let k = 0; k < N; k++) {
         const a = L * (0.1 + 0.8 * k / (N - 1)), prof = [], g = [];
         for (let d = D0 - gap * step; d <= D1 + gap * step; d += step) {
@@ -344,24 +450,57 @@
         }
         for (let i = gap; i < prof.length - gap; i++) { const p = prof[i - gap], q = prof[i + gap]; g.push((Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]) + Math.abs(p[2] - q[2])) / 9); }
         for (const [i, v] of peaksOf(g, 7)) peaks.push({ k, a, d: D0 + i * step, w: Math.min(1, v / 28) });
+        profs.push({ a, prof });
       }
       const lines = voteLines(peaks, L, D1, 0.02, 11, 0.1).filter(v => v.d > D0 + 0.05), top = Math.max(0, ...lines.map(v => v.w));
       // 가장 센 선의 절반 넘게 표를 얻은 선 가운데 카드 끝에 가장 가까운 것
-      const pick = lines.find(v => v.w > top * 0.55);
-      let r = { a: 3, b: 3, conf: 0 };
-      if (pick && pick.w > N * 0.12) {
-        const near = peaks.filter(p => Math.abs(p.d - (pick.d + pick.m * (p.a - L / 2))) < 0.24), ks = new Set(near.map(p => p.k)).size;
-        const f = fitLine(near.map(p => [p.a, p.d]), 0.12);
-        if (f && Math.abs(f.d[0]) > 0.9) {
-          const sl = f.d[1] / f.d[0], z = x => f.p[1] + sl * (x - f.p[0]);
-          r = { a: z(0), b: z(L), conf: clamp(ks / N * f.inliers * Math.min(1, pick.w / (ks * 0.35)), 0, 1) };
+      let pick = lines.find(v => v.w > top * 0.55), doubt = false;
+      if (pick) {
+        // 테두리 안에는 저작권 문구 같은 작은 글씨가 찍혀 있다(포켓몬은 아래, 원피스는 오른쪽).
+        // 진짜 테두리 선은 끊기지 않고 이어지지만, 글씨는 군데군데 끊기고 그 안쪽에서 테두리 색이 다시 나온다.
+        const tone = (p, d) => p[clamp(Math.round((d - D0) / step) + gap, 0, p.length - 1)];
+        const base = profs.map((_, k) => [0, 1, 2].map(c => { const s = []; for (let j = Math.max(0, k - 6); j <= Math.min(N - 1, k + 6); j++) for (let d = D0; d < D0 + 0.26; d += 0.08) s.push(tone(profs[j].prof, d)[c]); return median(s); }));
+        const same = (c, b) => Math.max(Math.abs(c[0] - b[0]), Math.abs(c[1] - b[1]), Math.abs(c[2] - b[2])) < 180; // 9개를 더한 값이라 색 차이 20에 해당
+        const share = off => profs.filter(({ a, prof }, k) => same(tone(prof, pick.d + pick.m * (a - L / 2) + off), base[k])).length / N;
+        doubt = share(0.3) > 0.15 || share(-0.24) < 0.6;
+        if (doubt) {
+          // 줄마다 테두리 색이 마지막으로 나온 깊이. 글씨 높이(1.3mm)보다 길게 안 나오면 거기서 끝난 것으로 본다.
+          const ends = [];
+          profs.forEach(({ a, prof }, k) => {
+            let last = D0;
+            for (let d = D0; d < D1; d += step) if (same(tone(prof, d), base[k])) last = d; else if (d - last > 1.3) { ends.push([a, last]); break; }
+          });
+          const f = ends.length > N * 0.5 && fitLine(ends, 0.22);
+          if (f && f.inliers * ends.length > N * 0.5 && Math.abs(f.d[0]) > 0.99) {
+            const z = f.p[1] + f.d[1] / f.d[0] * (L / 2 - f.p[0]), near = lines.filter(v => v.d > pick.d + 0.3 && Math.abs(v.d - z) < 0.5 && v.w > top * 0.3).sort((p, q) => Math.abs(p.d - z) - Math.abs(q.d - z))[0];
+            if (near && z < 6) { pick = near; doubt = false; }
+          }
         }
       }
-      out[side] = r;
+      info[side] = { L, peaks, lines, top, pick, doubt };
+      out[side] = fitPick(info[side], N);
+    }
+    // 그림이 테두리를 덮어 한 변만 애매하면, 나머지 세 변의 폭으로 어림한 자리에 실제로 있는 선을 고른다. 이때는 확인이 필요하다고 표시한다.
+    const width = s => (out[s].a + out[s].b) / 2;
+    for (const [s, op, x, y] of [['l', 'r', 't', 'b'], ['r', 'l', 't', 'b'], ['t', 'b', 'l', 'r'], ['b', 't', 'l', 'r']]) {
+      const me = info[s]; if (!me.pick || !me.doubt || [op, x, y].some(o => out[o].conf < 0.6 || (info[o].doubt && out[o].conf < 0.75))) continue;
+      const want = width(x) + width(y) - width(op); if (Math.abs(width(s) - want) < 0.6) continue;
+      const near = me.lines.filter(v => Math.abs(v.d - want) < 0.45 && v.w > me.top * 0.5).sort((p, q) => q.w - p.w)[0];
+      if (near) { me.pick = near; out[s] = fitPick(me, N); out[s].conf = Math.min(out[s].conf, 0.65); }
     }
     return out;
   }
-
+  function fitPick({ L, peaks, pick }, N) {
+    if (pick && pick.w > N * 0.12) {
+      const near = peaks.filter(p => Math.abs(p.d - (pick.d + pick.m * (p.a - L / 2))) < 0.24), ks = new Set(near.map(p => p.k)).size;
+      const f = fitLine(near.map(p => [p.a, p.d]), 0.12);
+      if (f && Math.abs(f.d[0]) > 0.9) {
+        const sl = f.d[1] / f.d[0], z = x => f.p[1] + sl * (x - f.p[0]);
+        return { a: z(0), b: z(L), conf: clamp(ks / N * f.inliers * Math.min(1, pick.w / (ks * 0.35)), 0, 1) };
+      }
+    }
+    return { a: 3, b: 3, conf: 0 };
+  }
   // ---------- 비율 ----------
   const SECT = [0.15, 0.5, 0.85];
   function measure(inner) {
@@ -380,7 +519,7 @@
     return [Math.asin(clamp(x, -1, 1)) * 57.2958, Math.asin(clamp(y, -1, 1)) * 57.2958];
   }
 
-  const api = { CARD_W, CARD_H, SECT, homography, project, orderQuad, dist, findCard, refineQuad, rectify, findInner, measure, worse, tiltFromQuad, fitLine, median };
+  const api = { CARD_W, CARD_H, SECT, homography, project, orderQuad, dist, findCard, locate, autoGate, refineQuad, rectify, findInner, measure, worse, tiltFromQuad, fitLine, median };
   if (typeof module === 'object' && module.exports) module.exports = api;
   root.Vision = api;
 })(typeof self !== 'undefined' ? self : globalThis);
